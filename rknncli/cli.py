@@ -3,45 +3,11 @@
 import argparse
 import sys
 from pathlib import Path
-from typing import List, Dict, Any
-import importlib.metadata as metadata
+from typing import Dict, Any
 
+from rknncli import __version__
 from rknncli.parser import RKNNParser
 from graphviz.backend import ExecutableNotFound
-
-
-def format_shape(size: List) -> List:
-    """Format tensor shape with dimension names.
-
-    Args:
-        size: List of dimension sizes.
-
-    Returns:
-        List of dimension names (strings) or dimension values.
-    """
-    return size
-
-
-def get_dtype_str(dtype_info: Dict) -> str:
-    """Get data type string from dtype info.
-
-    Args:
-        dtype_info: Dictionary containing dtype information.
-
-    Returns:
-        String representation of the data type.
-    """
-    if isinstance(dtype_info, dict):
-        # Try vx_type first, then qnt_type
-        vx_type = dtype_info.get("vx_type", "").strip()
-        if vx_type:
-            return vx_type.upper()
-        qnt_type = dtype_info.get("qnt_type", "").strip()
-        if qnt_type:
-            return qnt_type.upper()
-    return "FLOAT"
-
-
 
 
 def print_merged_model_info(parser: RKNNParser) -> None:
@@ -71,33 +37,27 @@ def print_merged_model_info(parser: RKNNParser) -> None:
 
 
 def print_io_info(parser: RKNNParser) -> None:
-    """Print input/output information from JSON.
+    """Print input/output information using merged FlatBuffers and JSON data.
 
     Args:
         parser: RKNNParser instance.
     """
-    # Get IO info from JSON only
-    inputs = parser.get_input_info()
-    outputs = parser.get_output_info()
+    inputs, outputs = parser.get_merged_io_info()
 
     def print_rknn_tensor(tensor: Dict):
         name = tensor.get("url", f"tensor_{tensor.get('tensor_id', 0)}")
         dtype = tensor.get("dtype", "")
-        # Handle dtype as dict or string
         if isinstance(dtype, dict):
-            # Extract vx_type if available, otherwise use empty string
             dtype_str = dtype.get("vx_type", "").strip() or dtype.get("qnt_type", "").strip() or "FLOAT"
         else:
             dtype_str = str(dtype) if dtype else "FLOAT16"
         dtype_str = dtype_str.upper()
 
         size = tensor.get("size", [])
-        shape = format_shape(size)
-        shape_str = "[" + ", ".join(f"'{s}'" if isinstance(s, str) else str(s) for s in shape) + "]"
+        shape_str = "[" + ", ".join(f"'{s}'" if isinstance(s, str) else str(s) for s in size) + "]"
 
         print(f'  ValueInfo "{name}": type {dtype_str}, shape {shape_str},')
 
-    # Print input information
     print("Input information")
     print("-" * 80)
     for tensor in inputs:
@@ -105,27 +65,10 @@ def print_io_info(parser: RKNNParser) -> None:
 
     print()
 
-    # Print output information
     print("Output information")
     print("-" * 80)
     for tensor in outputs:
         print_rknn_tensor(tensor)
-
-
-def print_model_summary(parser) -> None:
-    """Print model summary information.
-
-    Args:
-        parser: RKNNParser instance.
-    """
-    print(f"Model: {parser.get_model_name()}")
-    print(f"Version: {parser.get_version()}")
-    platforms = parser.get_target_platform()
-    if platforms:
-        print(f"Target Platform: {', '.join(platforms)}")
-    print()
-
-
 
 
 def main() -> int:
@@ -146,7 +89,7 @@ def main() -> int:
     parser.add_argument(
         "-v", "--version",
         action="version",
-        version=f"%(prog)s {metadata.version('rknncli')}",
+        version=f"%(prog)s {__version__}",
     )
     parser.add_argument(
         "--draw",

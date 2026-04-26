@@ -10,6 +10,7 @@ CATEGORY_COLORS = {
     'Math': '#ffd6e7',
     'Data': '#e6ffed',
     'Control': '#e5e7eb',
+    'Transform': '#d4f0ff',
     'Other': '#eef2ff',
 }
 

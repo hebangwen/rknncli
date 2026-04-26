@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import io
 import struct
-from typing import Dict, List, Optional, Sequence, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any
 
 from graphviz import Digraph
 
