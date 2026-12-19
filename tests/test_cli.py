@@ -1,6 +1,7 @@
 """Tests for the rknncli command-line interface."""
 
 import json
+import shutil
 import subprocess
 import sys
 
@@ -128,6 +129,9 @@ class TestRKNNCLI:
         assert payload["inputs"]
         assert payload["outputs"]
 
+    @pytest.mark.skipif(
+        shutil.which("dot") is None, reason="Graphviz is not installed"
+    )
     def test_cli_json_with_draw(self, rknn3_model, tmp_path):
         svg_path = tmp_path / "graph.svg"
         result = run_cli(rknn3_model, "--json", "--draw", svg_path)
