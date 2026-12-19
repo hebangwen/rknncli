@@ -10,6 +10,7 @@ used by rknncli.  They are kept in this module so the main parser can treat
 RKNN2 and RKNN3 models through the same interface.
 """
 
+import json
 import struct
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -284,6 +285,41 @@ class RKNXIOConfig:
 
 
 @dataclass
+class RKNXLlmConfig:
+    config_json: str
+    config: Dict[str, Any]
+    architectures: List[str] = field(default_factory=list)
+    model_type: str = ""
+    hidden_size: int = 0
+    intermediate_size: int = 0
+    num_hidden_layers: int = 0
+    num_attention_heads: int = 0
+    num_key_value_heads: int = 0
+    head_dim: int = 0
+    vocab_size: int = 0
+    max_position_embeddings: int = 0
+    hidden_act: str = ""
+    quantization: Dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "architectures": list(self.architectures),
+            "model_type": self.model_type,
+            "hidden_size": self.hidden_size,
+            "intermediate_size": self.intermediate_size,
+            "num_hidden_layers": self.num_hidden_layers,
+            "num_attention_heads": self.num_attention_heads,
+            "num_key_value_heads": self.num_key_value_heads,
+            "head_dim": self.head_dim,
+            "vocab_size": self.vocab_size,
+            "max_position_embeddings": self.max_position_embeddings,
+            "hidden_act": self.hidden_act,
+            "quantization": self.quantization,
+            "config": self.config,
+        }
+
+
+@dataclass
 class RKNXHeader:
     version: int
     description: str
@@ -298,6 +334,7 @@ class RKNXHeader:
     default_shape_id: int
     custom_string: str = ""
     io_configs: List[RKNXIOConfig] = field(default_factory=list)
+    llm_config: Optional[RKNXLlmConfig] = None
 
 
 class RKNXParser:
@@ -315,6 +352,7 @@ class RKNXParser:
     def _parse_header(self) -> RKNXHeader:
         table = _Table.root(self._buffer, HEADER_OFFSET)
         hardware = table.table_field(5)
+        llm_table = table.table_field(10)
         return RKNXHeader(
             version=table.u32(0),
             description=table.string(1),
@@ -329,7 +367,60 @@ class RKNXParser:
             default_shape_id=table.i32(8),
             custom_string=table.string(11),
             io_configs=[self._parse_io_config(item) for item in table.tables(9)],
+            llm_config=self._parse_llm_config(llm_table) if llm_table else None,
         )
+
+    def _parse_llm_config(self, table: _Table) -> Optional[RKNXLlmConfig]:
+        config_json = table.string(11)
+        if not config_json:
+            return None
+        try:
+            config = json.loads(config_json)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(config, dict):
+            return None
+
+        architectures = config.get("architectures") or []
+        if not isinstance(architectures, list):
+            architectures = []
+        quantization = config.get("quantization_config") or {}
+        if not isinstance(quantization, dict):
+            quantization = {}
+
+        hidden_size = self._config_int(config, "hidden_size")
+        num_heads = self._config_int(config, "num_attention_heads")
+        head_dim = self._config_int(config, "head_dim")
+        if not head_dim and num_heads and hidden_size % num_heads == 0:
+            head_dim = hidden_size // num_heads
+
+        return RKNXLlmConfig(
+            config_json=config_json,
+            config=config,
+            architectures=[str(item) for item in architectures],
+            model_type=str(config.get("model_type", "")),
+            hidden_size=hidden_size,
+            intermediate_size=self._config_int(config, "intermediate_size"),
+            num_hidden_layers=self._config_int(config, "num_hidden_layers"),
+            num_attention_heads=num_heads,
+            num_key_value_heads=self._config_int(
+                config, "num_key_value_heads"
+            ),
+            head_dim=head_dim,
+            vocab_size=self._config_int(config, "vocab_size"),
+            max_position_embeddings=self._config_int(
+                config, "max_position_embeddings"
+            ),
+            hidden_act=str(config.get("hidden_act", "")),
+            quantization=quantization,
+        )
+
+    @staticmethod
+    def _config_int(config: Dict[str, Any], key: str) -> int:
+        value = config.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0
+        return int(value)
 
     def _parse_io_config(self, table: _Table) -> RKNXIOConfig:
         return RKNXIOConfig(
@@ -479,8 +570,59 @@ class RKNXParser:
             for tensor in compute_graph.tensors
         }
 
+        core_bases: Dict[int, int] = {}
+        for tensor in compute_graph.tensors:
+            if tensor.name.startswith("core") and tensor.name.endswith("_fake_in"):
+                core_text = tensor.name[len("core"):-len("_fake_in")]
+                if core_text.isdigit():
+                    core_bases[int(core_text)] = tensor.index
+
+        def is_fake_sync(inputs: List[int], outputs: List[int]) -> bool:
+            input_names = [
+                tensors[index].name.lower()
+                for index in inputs
+                if index in tensors
+            ]
+            output_names = [
+                tensors[index].name.lower()
+                for index in outputs
+                if index in tensors
+            ]
+            return (
+                bool(input_names)
+                and bool(output_names)
+                and all("fake_in" in name for name in input_names)
+                and all("fake_out" in name for name in output_names)
+            )
+
         nodes: List[NodeInfo] = []
-        for index, task in enumerate(compute_graph.tasks):
+
+        def add_node(
+            name: str,
+            op_type: str,
+            inputs: List[int],
+            outputs: List[int],
+        ) -> None:
+            nodes.append(
+                NodeInfo(
+                    index=len(nodes),
+                    name=name,
+                    op_type=op_type,
+                    inputs=inputs,
+                    outputs=outputs,
+                )
+            )
+
+        for tensor_index in compute_graph.inputs:
+            tensor = tensors.get(tensor_index)
+            add_node(
+                tensor.name if tensor else f"input_{tensor_index}",
+                "InputOperator",
+                [],
+                [tensor_index],
+            )
+
+        for task in compute_graph.tasks:
             op_type = task.type_name
             if task.operators:
                 op_types = []
@@ -490,22 +632,151 @@ class RKNXParser:
                         op_types.append(name)
                 if op_types:
                     op_type = "\n".join(op_types)
-            nodes.append(
-                NodeInfo(
-                    index=index,
-                    name=task.name,
-                    op_type=op_type,
-                    inputs=list(task.inputs),
-                    outputs=list(task.outputs),
-                )
+
+            task_inputs = list(task.inputs)
+            task_outputs = list(task.outputs)
+            core_base = core_bases.get(task.plan_core_id)
+            if task.plan_core_id and core_base is not None:
+                task_inputs = [core_base + index for index in task_inputs]
+                task_outputs = [core_base + index for index in task_outputs]
+
+            if task.plan_core_id and is_fake_sync(task_inputs, task_outputs):
+                continue
+
+            add_node(task.name, op_type, task_inputs, task_outputs)
+
+        for tensor_index in compute_graph.outputs:
+            tensor = tensors.get(tensor_index)
+            add_node(
+                tensor.name if tensor else f"output_{tensor_index}",
+                "OutputOperator",
+                [tensor_index],
+                [],
             )
 
         return Graph(nodes=nodes, tensors=tensors)
 
+    def validate_llm_config(self) -> List[str]:
+        """Check embedded LLM config values against the model I/O."""
+
+        config = self.header.llm_config
+        if config is None:
+            return []
+
+        issues: List[str] = []
+        io_config = self.io_config()
+
+        for field_name, value in (
+            ("num_hidden_layers", config.num_hidden_layers),
+            ("num_attention_heads", config.num_attention_heads),
+            ("hidden_size", config.hidden_size),
+            ("intermediate_size", config.intermediate_size),
+            ("vocab_size", config.vocab_size),
+            ("max_position_embeddings", config.max_position_embeddings),
+        ):
+            if value <= 0:
+                issues.append(f"{field_name} is missing or invalid")
+
+        if (
+            config.num_attention_heads
+            and config.num_key_value_heads
+            and config.num_key_value_heads > config.num_attention_heads
+        ):
+            issues.append(
+                "num_key_value_heads is greater than num_attention_heads"
+            )
+        if (
+            config.num_attention_heads
+            and config.num_key_value_heads
+            and config.num_attention_heads % config.num_key_value_heads
+        ):
+            issues.append("num_attention_heads is not divisible by num_key_value_heads")
+        if (
+            config.hidden_size
+            and config.num_attention_heads
+            and not config.head_dim
+        ):
+            issues.append(
+                "hidden_size is not divisible by num_attention_heads"
+            )
+
+        group_size = config.quantization.get("group_size")
+        if isinstance(group_size, float) and group_size.is_integer():
+            group_size = int(group_size)
+        if (
+            isinstance(group_size, int)
+            and not isinstance(group_size, bool)
+            and group_size > 0
+        ):
+            for field_name, value in (
+                ("hidden_size", config.hidden_size),
+                ("intermediate_size", config.intermediate_size),
+            ):
+                if value and value % group_size:
+                    issues.append(
+                        f"{field_name} {value} is not divisible by "
+                        f"quantization group_size {group_size}"
+                    )
+
+        for token_name in ("bos_token_id", "eos_token_id", "pad_token_id"):
+            token_id = config.config.get(token_name)
+            if (
+                isinstance(token_id, int)
+                and not isinstance(token_id, bool)
+                and config.vocab_size
+                and not 0 <= token_id < config.vocab_size
+            ):
+                issues.append(
+                    f"{token_name} {token_id} is outside vocab_size "
+                    f"{config.vocab_size}"
+                )
+
+        embedding = next(
+            (
+                tensor
+                for tensor in io_config.inputs
+                if "embed" in tensor.name.lower()
+            ),
+            None,
+        )
+        if (
+            embedding is not None
+            and config.hidden_size
+            and embedding.shape
+            and embedding.shape[-1] != config.hidden_size
+        ):
+            issues.append(
+                f"input embedding size {embedding.shape[-1]} does not match "
+                f"hidden_size {config.hidden_size}"
+            )
+        if (
+            embedding is not None
+            and config.max_position_embeddings
+            and len(embedding.shape) >= 3
+            and embedding.shape[-2] > config.max_position_embeddings
+        ):
+            issues.append(
+                f"input sequence length {embedding.shape[-2]} exceeds "
+                f"max_position_embeddings {config.max_position_embeddings}"
+            )
+
+        output = io_config.outputs[0] if io_config.outputs else None
+        if (
+            output is not None
+            and config.vocab_size
+            and output.shape
+            and output.shape[-1] != config.vocab_size
+        ):
+            issues.append(
+                f"output size {output.shape[-1]} does not match "
+                f"vocab_size {config.vocab_size}"
+            )
+        return issues
+
     def info(self) -> Dict[str, Any]:
         """Return a summary dictionary used by the unified parser."""
 
-        return {
+        info: Dict[str, Any] = {
             "format": "RKNN3",
             "source": "undefined" if self.header.framework_layout == 0 else str(
                 self.header.framework_layout
@@ -525,3 +796,10 @@ class RKNXParser:
             "default_shape_id": self.header.default_shape_id,
             "submodel_number": self.header.submodel_number,
         }
+        if self.header.llm_config is not None:
+            llm_info = self.header.llm_config.as_dict()
+            info["llm"] = llm_info
+            info["llm_validation"] = self.validate_llm_config()
+            if llm_info["architectures"]:
+                info["architecture"] = ", ".join(llm_info["architectures"])
+        return info

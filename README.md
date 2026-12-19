@@ -1,14 +1,19 @@
 # RKNN CLI
 
-A command line tool for parsing and displaying RKNN model information with FlatBuffers support.
+A command line tool for parsing and displaying RKNN and RKLLM model information.
 
 ## Features
 
 - Parse both FlatBuffers binary data and JSON metadata from RKNN files
 - Parse RKNN3 (`RKNX`) model containers
+- Parse RKLLM v3 (`GGUF`-based) model directories
+- Display embedded RKNN3/RKLLM LLM architecture and quantization metadata
+- Validate LLM config values against model inputs, outputs and tokenizer data
 - Extract detailed model information including format, compiler, runtime
 - Display input/output tensor information with normalized layout and data type
 - Visualize FlatBuffers graph with Graphviz (SVG output)
+- Machine-readable `--json` output with selectable subgraphs
+- Transformer regression coverage for Qwen3, BGE reranker and SenseVoice
 - Python 3.8+ compatible
 
 ## Installation
@@ -39,15 +44,29 @@ Example:
 rknncli assets/yolov5s-640-640-rk3588.rknn
 rknncli assets/yolov5-rknn3.rknn
 rknncli assets/sensevoice-small-rknn3.rknn
+rknncli assets/rkllm/Pleias-RAG-350M-w8a8.rkllm
 ```
 
 Graph visualization:
 
 ```bash
 rknncli assets/yolov5s-640-640-rk3588.rknn --draw yolov5s.svg
+rknncli assets/qwen3-0.6b-rknn3.rknn --graph-index 1 --draw qwen3-decode.svg
+rknncli assets/bge-reranker-v2-m3-rknn3.rknn --graph-index 6 --draw bge-128.svg
 ```
 
 Note: Graph visualization requires Graphviz installed and `dot` available in `PATH`.
+RKNN3 multi-graph models expose one graph per shape bucket; nodes with
+unresolved inputs are drawn with a dashed border.
+
+Machine-readable output:
+
+```bash
+rknncli assets/qwen3-0.6b-rknn3.rknn --json --graph-index 1
+```
+
+The JSON payload contains `info`, `inputs`, `outputs`, compact `graphs`
+summaries, `selected_graph_index` and the full `selected_graph` detail.
 
 ## Output Format
 
@@ -75,6 +94,25 @@ Output information
 
 RKNN3 models use the same output structure, with `Format: RKNN3`,
 `Toolkit: ...`, and layouts taken from the RKNX tensor metadata.
+Models with an embedded Hugging Face config also print an `LLM configuration`
+section, for example:
+
+```
+Architecture: Qwen3ForCausalLM
+LLM configuration
+--------------------------------------------------------------------------------
+  Model type: qwen3
+  Layers: 28
+  Hidden size: 1024
+  Attention heads: 16
+  KV heads: 8
+  Vocab size: 151936
+  Quantization: 4-bit, gptq, group 32
+```
+
+RKLLM v3 models print architecture and tensor-directory summaries instead of
+input/output tensors. Graph visualization is not supported for RKLLM models.
+Both parsers print `Warning:` lines when cross-field validation fails.
 
 ## Development
 

@@ -4,10 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository Overview
 
-This is a Python project repository for working with RKNN (Rockchip Neural Network) files. The repository contains:
-- A CLI tool (`rknncli`) for analyzing and visualizing RKNN model files
+This is a Python project repository for working with RKNN and RKLLM (Rockchip) files. The repository contains:
+- A CLI tool (`rknncli`) for analyzing and visualizing RKNN/RKLLM model files
 - A FlatBuffers schema file (`schemas/rknn.fbs`) defining the RKNN model format
-- RKNN model files in the `assets/` directory (YOLOv5 variants)
+- RKNN/RKLLM model files in the `assets/` directory
 - A Python virtual environment (`.venv/`)
 
 ## Project Structure
@@ -20,8 +20,9 @@ This is a Python project repository for working with RKNN (Rockchip Neural Netwo
 │   ├── __init__.py
 │   ├── _version.py     # Auto-generated version
 │   ├── cli.py          # Command-line interface
-│   ├── parser.py       # Unified RKNN2/RKNN3/JSON parser
+│   ├── parser.py       # Unified RKNN2/RKNN3/RKLLM/JSON parser
 │   ├── rknx.py         # RKNN3 (RKNX) container reader
+│   ├── rkllm.py        # RKLLM v3 (masked GGUF) directory reader
 │   ├── layout.py       # Tensor layout normalization
 │   ├── graph.py        # Graph representation and Graphviz visualization
 │   └── metadata.py     # Operator categories and colors
@@ -55,6 +56,13 @@ rknncli assets/model.rknn
 ### Generate Model Visualization
 ```bash
 rknncli --draw output.svg assets/model.rknn
+rknncli assets/model.rknn --graph-index 1 --draw subgraph.svg
+```
+
+### Machine-readable Output
+```bash
+rknncli assets/model.rknn --json
+rknncli assets/model.rknn --json --graph-index 1
 ```
 
 ### Run Tests
@@ -67,6 +75,17 @@ pytest
 - **FlatBuffers Schema**: The `schemas/rknn.fbs` file defines the structure of RKNN model files using FlatBuffers serialization format
 - **RKNN Files**: Neural network model files in Rockchip's format (note: these are ignored by git as per `.gitignore:218`)
 - **Dependencies**: flatbuffers, graphviz
+- **RKNN3 LLM config**: header table field 10 points to a config table whose
+  field 11 holds the Hugging Face `config.json`; parsed values are exposed as
+  `info["llm"]` and cross-checked into `info["llm_validation"]`
+- **RKLLM layout**: GGUF v3 directory with a fixed 256-byte XOR mask applied
+  only to the magic and all strings; numeric fields and tensor payloads are
+  unmasked
+- **Graph selection**: `parser.graph_count()`, `get_graph_summaries()` and
+  `get_graph_detail(index)` back both `--json` and `--graph-index`
+- **Draw semantics**: RKNN3 input/output tensors become explicit
+  `InputOperator`/`OutputOperator` nodes; nodes whose inputs have no producer
+  are drawn with a dashed border and an unresolved-input count
 
 ## Working with RKNN Files
 

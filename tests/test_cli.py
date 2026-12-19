@@ -1,5 +1,6 @@
 """Tests for the rknncli command-line interface."""
 
+import json
 import subprocess
 import sys
 
@@ -20,15 +21,17 @@ class TestRKNNCLI:
     def test_cli_help(self):
         result = run_cli("--help")
         assert result.returncode == 0
-        assert "A command line tool for parsing and displaying RKNN model information" in result.stdout
+        assert "parsing and displaying RKNN and RKLLM" in result.stdout
         assert "--draw" in result.stdout
+        assert "--json" in result.stdout
+        assert "--graph-index" in result.stdout
         assert "--graphviz" not in result.stdout
 
     def test_cli_version(self):
         result = run_cli("--version")
         assert result.returncode == 0
         assert "rknncli" in result.stdout
-        assert "0.4.0" in result.stdout
+        assert "0.5.0" in result.stdout
 
     def test_cli_nonexistent_file(self):
         result = run_cli("nonexistent.rknn")
@@ -74,6 +77,94 @@ class TestRKNNCLI:
             'ValueInfo "logits": type FLOAT16, shape [1, 170, 25055]'
             in result.stdout
         )
+
+    def test_cli_rknx_llm_config(self, qwen3_model):
+        result = run_cli(qwen3_model)
+        assert result.returncode == 0
+        assert "Architecture: Qwen3ForCausalLM" in result.stdout
+        assert "Layers: 28" in result.stdout
+        assert "Hidden size: 1024" in result.stdout
+        assert "Quantization: 4-bit, gptq, group 32" in result.stdout
+
+    def test_cli_json_graph_selection(self, qwen3_model):
+        result = run_cli(qwen3_model, "--json", "--graph-index", "1")
+        assert result.returncode == 0
+        payload = json.loads(result.stdout)
+        assert payload["format"] == "rknn3"
+        assert payload["info"]["architecture"] == "Qwen3ForCausalLM"
+        assert payload["info"]["llm"]["architectures"] == [
+            "Qwen3ForCausalLM"
+        ]
+        assert payload["selected_graph_index"] == 1
+        assert payload["selected_graph"]["num_tensors"] == 32
+        assert payload["selected_graph"]["inputs"][0]["name"] == "input_embeds"
+
+    def test_cli_graph_index_out_of_range(self, qwen3_model):
+        result = run_cli(qwen3_model, "--graph-index", "9")
+        assert result.returncode == 1
+        assert "Graph index out of range" in result.stderr
+
+    def test_cli_bge_graph_selection(self, bge_reranker_model):
+        result = run_cli(
+            bge_reranker_model, "--json", "--graph-index", "6"
+        )
+        assert result.returncode == 0
+        payload = json.loads(result.stdout)
+        assert payload["format"] == "rknn3"
+        assert len(payload["graphs"]) == 7
+        assert payload["selected_graph_index"] == 6
+        assert payload["selected_graph"]["num_inputs"] == 3
+        assert payload["selected_graph"]["inputs"][0]["name"] == "input_ids"
+        assert payload["selected_graph"]["inputs"][0]["shape"] == [1, 128]
+
+    def test_cli_json_rknn2(self, rknn2_model):
+        result = run_cli(rknn2_model, "--json")
+        assert result.returncode == 0
+        payload = json.loads(result.stdout)
+        assert payload["format"] == "rknn2"
+        assert payload["graphs"]
+        assert payload["selected_graph_index"] == 0
+        assert payload["selected_graph"]["tensors"]
+        assert payload["inputs"]
+        assert payload["outputs"]
+
+    def test_cli_json_with_draw(self, rknn3_model, tmp_path):
+        svg_path = tmp_path / "graph.svg"
+        result = run_cli(rknn3_model, "--json", "--draw", svg_path)
+        assert result.returncode == 0
+        json.loads(result.stdout)
+        assert "Graphviz SVG written" in result.stderr
+        assert svg_path.exists()
+
+    def test_cli_rkllm_model(self, rkllm_model):
+        result = run_cli(rkllm_model)
+        assert result.returncode == 0
+        assert "Format: RKLLM" in result.stdout
+        assert "Toolkit: rkllm-toolkit 1.2.1b1" in result.stdout
+        assert "Architecture: llama" in result.stdout
+        assert "Tensors: 4" in result.stdout
+        assert "Layers: 1" in result.stdout
+        assert "Context length: 128" in result.stdout
+        assert "Quantization: w8a8" in result.stdout
+        assert "Tensor summary" in result.stdout
+        assert "w8a8: 2" in result.stdout
+
+    def test_cli_rkllm_json(self, rkllm_model):
+        result = run_cli(rkllm_model, "--json")
+        assert result.returncode == 0
+        payload = json.loads(result.stdout)
+        assert payload["format"] == "rkllm"
+        assert payload["info"]["architecture"] == "llama"
+        assert payload["info"]["quantization"] == "w8a8"
+        assert payload["info"]["llm_validation"] == []
+        assert payload["tensor_summary"] == {"f16": 1, "f32": 1, "w8a8": 2}
+        assert payload["graphs"] == []
+        assert payload["selected_graph"] is None
+
+    def test_cli_rkllm_draw_unsupported(self, rkllm_model, tmp_path):
+        result = run_cli(rkllm_model, "--draw", tmp_path / "graph.svg")
+        assert result.returncode == 1
+        assert "not supported for RKLLM" in result.stderr
 
     def test_cli_layout_output(self, rknn_files):
         if not rknn_files:

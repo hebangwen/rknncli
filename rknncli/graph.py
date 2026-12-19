@@ -163,15 +163,35 @@ class Graph:
         dot.attr(rankdir="TB")
         dot.attr("node", shape="box", style="rounded,filled")
 
+        unresolved = {
+            node.index: [
+                tensor_idx
+                for tensor_idx in node.inputs
+                if tensor_idx not in self._producers
+            ]
+            for node in self.nodes
+        }
+
         for node in self.nodes:
             label = self._format_node_label(node)
+            attrs = {
+                "style": "rounded,filled",
+                "fillcolor": metadata.get_node_color(node.op_type),
+            }
+            missing = unresolved[node.index]
+            if missing:
+                names = [
+                    self.tensors[tensor_idx].name
+                    if tensor_idx in self.tensors
+                    else f"tensor_{tensor_idx}"
+                    for tensor_idx in missing
+                ]
+                label = f"{label}\n{len(missing)} unresolved input(s)"
+                attrs["style"] = "rounded,filled,dashed"
+                attrs["color"] = "#b45309"
+                attrs["tooltip"] = "Unresolved inputs: " + ", ".join(names)
             node_id = f"n{node.index}"
-            dot.node(
-                node_id,
-                label=label,
-                style="rounded,filled",
-                fillcolor=metadata.get_node_color(node.op_type),
-            )
+            dot.node(node_id, label=label, **attrs)
 
         for node in self.nodes:
             node_id = f"n{node.index}"

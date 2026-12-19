@@ -58,6 +58,16 @@ jobs:
         curl -L -o assets/sensevoice-small-rknn3.rknn \
           https://huggingface.co/DFRobot/sensevoice-small-rknn3-rk1828/resolve/04970d738667047beceb6e6a8ca4ca1c7e1e3103/model/sensevoice_fix_10s.rknn
 
+        # 下载 Qwen3-0.6B RKNN3 Transformer 模型
+        echo "Downloading Qwen3-0.6B RKNN3 model..."
+        curl -L -o assets/qwen3-0.6b-rknn3.rknn \
+          https://huggingface.co/t-firefly/qwen3-0.6b-rknn3-rk1828/resolve/288f37617afd63f0947e9021a7af76e9e080795a/Qwen3-0.6B-40960.rknn
+
+        # 下载 BGE reranker RKNN3 Transformer 模型
+        echo "Downloading BGE reranker RKNN3 model..."
+        curl -L -o assets/bge-reranker-v2-m3-rknn3.rknn \
+          https://huggingface.co/t-firefly/bge-reranker-v2-m3-rknn3-rk1828/resolve/06adcc63f1d9156a52ea824a8e7f4224c1de7dc9/bge-reranker-v2-m3-5632.rknn
+
         # 验证下载的文件
         echo "Verifying downloaded models:"
         ls -la assets/*.rknn

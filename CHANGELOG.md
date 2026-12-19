@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-19
+
+### Added
+- RKLLM v3 container parsing, including masked GGUF metadata, architecture
+  details and tensor-directory summaries
+- Synthetic RKLLM fixture and parser/CLI regression tests
+- RKNN3 embedded LLM architecture, quantization and config-validation output
+- RKLLM metadata and tensor-shape validation, including tokenizer vocabulary
+  and embedding/output dimension checks
+- Qwen3-0.6B and BGE-reranker-v2-m3 RKNN3 Transformer fixtures in CI
+- `--json` machine-readable output and `--graph-index` subgraph selection
+
+### Changed
+- RKNN3 graph visualization adds input/output nodes, remaps per-core task
+  tensors and filters fake multi-core synchronization tasks
+- Graph nodes with unresolved inputs now render with a dashed border and an
+  explicit unresolved-input count
+
 ## [0.4.0] - 2026-12-19
 
 ### Added

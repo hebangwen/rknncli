@@ -10,6 +10,7 @@ from graphviz import Digraph
 
 from rknncli.graph import Graph as ComputeGraph
 from rknncli.layout import normalize_layout, resolve_layout
+from rknncli.rkllm import RKLLMParser, is_rkllm_magic
 from rknncli.rknx import RKNXParser
 from rknncli.schema.rknn.Graph import Graph as FBGraph
 from rknncli.schema.rknn.Model import Model
@@ -35,6 +36,7 @@ class RKNNParser:
         self.model_info: Dict[str, Any] = {}
         self.fb_model: Optional[Model] = None
         self.vpmn_graph: Optional[ComputeGraph] = None
+        self.rkllm: Optional[RKLLMParser] = None
         self.rknx: Optional[RKNXParser] = None
         self._fb_info_cache: Optional[Dict[str, Any]] = None
         self._generator_cache: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
@@ -68,6 +70,10 @@ class RKNNParser:
 
             if probe.startswith(self.RKNX_MAGIC):
                 self._parse_rknn3()
+                return
+
+            if is_rkllm_magic(probe[:4]):
+                self._parse_rkllm()
                 return
 
         raise ValueError(f"Invalid magic number: {probe[:4]!r}")
@@ -136,10 +142,26 @@ class RKNNParser:
             "file_length": self.file_path.stat().st_size,
         }
 
+    def _parse_rkllm(self) -> None:
+        """Parse RKLLM v3 (masked GGUF) files."""
+
+        self.rkllm = RKLLMParser(self.file_path)
+        self.format = "rkllm"
+        self.header = {
+            "magic": b"GGUF",
+            "padding": b"",
+            "file_format": self.rkllm.header.version,
+            "file_length": self.file_path.stat().st_size,
+        }
+
     def get_flatbuffers_info(self) -> Dict[str, Any]:
         """Get FlatBuffers model information."""
 
         if self._fb_info_cache is not None:
+            return self._fb_info_cache
+
+        if self.format == "rkllm" and self.rkllm is not None:
+            self._fb_info_cache = self.rkllm.info()
             return self._fb_info_cache
 
         if self.format == "rknn3" and self.rknx is not None:
@@ -280,6 +302,9 @@ class RKNNParser:
     def get_input_info(self) -> List[Dict[str, Any]]:
         """Get model input information."""
 
+        if self.rkllm is not None:
+            return []
+
         if self.rknx is not None:
             return [tensor.as_io_info() for tensor in self.rknx.io_config().inputs]
 
@@ -296,6 +321,9 @@ class RKNNParser:
 
     def get_output_info(self) -> List[Dict[str, Any]]:
         """Get model output information."""
+
+        if self.rkllm is not None:
+            return []
 
         if self.rknx is not None:
             return [tensor.as_io_info() for tensor in self.rknx.io_config().outputs]
@@ -314,6 +342,10 @@ class RKNNParser:
     def get_model_name(self) -> str:
         """Get model name."""
 
+        if self.rkllm is not None:
+            return str(
+                self.rkllm.metadata.get("general.name") or self.file_path.stem
+            )
         if self.rknx is not None:
             return self.rknx.header.description or self.file_path.stem
         return self.model_info.get("name", "Unknown")
@@ -321,12 +353,17 @@ class RKNNParser:
     def get_version(self) -> str:
         """Get model version."""
 
+        if self.rkllm is not None:
+            return str(self.rkllm.header.version)
         if self.rknx is not None:
             return str(self.rknx.header.version)
         return self.model_info.get("version", "Unknown")
 
     def get_target_platform(self) -> List[str]:
         """Get target platform."""
+
+        if self.rkllm is not None:
+            return []
 
         if self.rknx is not None:
             return [self.rknx.header.target_platform] if self.rknx.header.target_platform else []
@@ -383,6 +420,9 @@ class RKNNParser:
     def get_merged_io_info(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Get merged input/output information from all available sources."""
 
+        if self.rkllm is not None:
+            return [], []
+
         if self.rknx is not None:
             return self.get_input_info(), self.get_output_info()
 
@@ -424,9 +464,184 @@ class RKNNParser:
             raise ValueError(f"Graph not found at index {graph_index}")
         return graph
 
+    def graph_count(self) -> int:
+        """Return the number of selectable graphs."""
+
+        if self.rkllm is not None:
+            return 0
+        if self.rknx is not None:
+            return len(self.rknx.compute_graphs())
+        if self.fb_model is not None:
+            return self.fb_model.GraphsLength()
+        if self.vpmn_graph is not None:
+            return 1
+        if self.model_info and "nodes" in self.model_info and "connection" in self.model_info:
+            return 1
+        return 0
+
+    @staticmethod
+    def _rknx_tensor_json(tensor: Any) -> Dict[str, Any]:
+        return {
+            "index": tensor.index,
+            "name": tensor.name,
+            "shape": list(tensor.shape),
+            "orig_shape": list(tensor.orig_shape),
+            "type": tensor.type_name,
+            "layout": tensor.layout_name,
+            "category": tensor.category_name,
+        }
+
+    def _rknx_graph_summary(self, index: int) -> Dict[str, Any]:
+        if self.rknx is None:
+            return {}
+        graph = self.rknx.compute_graphs()[index]
+        return {
+            "index": index,
+            "num_tensors": len(graph.tensors),
+            "num_tasks": len(graph.tasks),
+            "num_nodes": len(graph.tasks),
+            "num_inputs": len(graph.inputs),
+            "num_outputs": len(graph.outputs),
+            "inputs": [
+                self._rknx_tensor_json(graph.tensors[tensor_index])
+                for tensor_index in graph.inputs
+                if 0 <= tensor_index < len(graph.tensors)
+            ],
+            "outputs": [
+                self._rknx_tensor_json(graph.tensors[tensor_index])
+                for tensor_index in graph.outputs
+                if 0 <= tensor_index < len(graph.tensors)
+            ],
+        }
+
+    def _rknx_graph_detail(self, index: int) -> Dict[str, Any]:
+        if self.rknx is None:
+            return {}
+        graph = self.rknx.compute_graphs()[index]
+        detail = self._rknx_graph_summary(index)
+        detail["mode"] = graph.mode
+        detail["tensors"] = [
+            self._rknx_tensor_json(tensor) for tensor in graph.tensors
+        ]
+        detail["tasks"] = [
+            {
+                "index": task.index,
+                "name": task.name,
+                "type": task.type_name,
+                "core": task.plan_core_id,
+                "inputs": list(task.inputs),
+                "outputs": list(task.outputs),
+            }
+            for task in graph.tasks
+        ]
+        return detail
+
+    def _fb_graph_detail(self, index: int) -> Dict[str, Any]:
+        graph = self._get_graph(index)
+        info = self.get_flatbuffers_info().get("graphs", [])
+        graph_info = dict(info[index]) if index < len(info) else {}
+        tensor_map = {
+            tensor["index"]: tensor
+            for tensor in graph_info.get("tensors", [])
+        }
+        graph_info.update(
+            {
+                "index": index,
+                "inputs": [
+                    tensor_map.get(
+                        graph.Inputs(input_index),
+                        {"index": graph.Inputs(input_index)},
+                    )
+                    for input_index in range(graph.InputsLength())
+                ],
+                "outputs": [
+                    tensor_map.get(
+                        graph.Outputs(output_index),
+                        {"index": graph.Outputs(output_index)},
+                    )
+                    for output_index in range(graph.OutputsLength())
+                ],
+            }
+        )
+        return graph_info
+
+    def get_graph_summaries(self) -> List[Dict[str, Any]]:
+        """Return compact summaries for every selectable graph."""
+
+        if self.rknx is not None:
+            return [
+                self._rknx_graph_summary(index)
+                for index in range(len(self.rknx.compute_graphs()))
+            ]
+
+        info = self.get_flatbuffers_info()
+        summaries = []
+        for index, graph in enumerate(info.get("graphs", [])):
+            summaries.append(
+                {
+                    "index": index,
+                    "num_tensors": graph.get("num_tensors", 0),
+                    "num_nodes": graph.get("num_nodes", 0),
+                    "num_inputs": graph.get("num_inputs", 0),
+                    "num_outputs": graph.get("num_outputs", 0),
+                }
+            )
+        if not summaries and self.graph_count():
+            graph = self.build_graph(0)
+            summaries.append(
+                {
+                    "index": 0,
+                    "num_tensors": len(graph.tensors),
+                    "num_nodes": len(graph.nodes),
+                    "num_inputs": 0,
+                    "num_outputs": 0,
+                }
+            )
+        return summaries
+
+    def get_graph_detail(self, graph_index: int = 0) -> Dict[str, Any]:
+        """Return detailed information for one selected graph."""
+
+        count = self.graph_count()
+        if graph_index < 0 or graph_index >= count:
+            raise ValueError(
+                f"Graph index out of range: {graph_index} (total {count})"
+            )
+        if self.rknx is not None:
+            return self._rknx_graph_detail(graph_index)
+        if self.fb_model is not None:
+            return self._fb_graph_detail(graph_index)
+
+        graph = self.build_graph(graph_index)
+        return {
+            "index": graph_index,
+            "num_tensors": len(graph.tensors),
+            "num_nodes": len(graph.nodes),
+            "tensors": [
+                {
+                    "index": tensor.index,
+                    "name": tensor.name,
+                    "shape": list(tensor.shape),
+                }
+                for tensor in graph.tensors.values()
+            ],
+            "nodes": [
+                {
+                    "index": node.index,
+                    "name": node.name,
+                    "type": node.op_type,
+                    "inputs": list(node.inputs),
+                    "outputs": list(node.outputs),
+                }
+                for node in graph.nodes
+            ],
+        }
+
     def build_graph(self, graph_index: int = 0) -> ComputeGraph:
         """Build a compute graph for the requested graph index."""
 
+        if self.rkllm is not None:
+            raise ValueError("Graph visualization is not supported for RKLLM models")
         if self.rknx is not None:
             return self.rknx.build_graph(graph_index)
         if self.fb_model:
