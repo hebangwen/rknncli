@@ -1,14 +1,13 @@
 """Graph utilities for RKNN FlatBuffers visualization and shape inference."""
 
-from dataclasses import dataclass
 import io
 import struct
-from typing import Dict, List, Optional, Tuple, Any
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 from graphviz import Digraph
 
 from rknncli import metadata
-
 from rknncli.schema.rknn.Graph import Graph as FBGraph
 
 

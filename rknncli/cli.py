@@ -3,11 +3,12 @@
 import argparse
 import sys
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict
+
+from graphviz.backend import ExecutableNotFound
 
 from rknncli import __version__
 from rknncli.parser import RKNNParser
-from graphviz.backend import ExecutableNotFound
 
 
 def print_merged_model_info(parser: RKNNParser) -> None:
@@ -29,6 +30,8 @@ def print_merged_model_info(parser: RKNNParser) -> None:
         print(f"Source: {fb_info.get('source', 'Unknown')}")
         print(f"Compiler: {fb_info.get('compiler', 'Unknown')}")
         print(f"Runtime: {fb_info.get('runtime', 'Unknown')}")
+        if fb_info.get("toolkit"):
+            print(f"Toolkit: {fb_info['toolkit']}")
 
         if fb_info.get("num_graphs", 0) > 0:
             print(f"Number of graphs: {fb_info['num_graphs']}")
@@ -55,8 +58,12 @@ def print_io_info(parser: RKNNParser) -> None:
 
         size = tensor.get("size", [])
         shape_str = "[" + ", ".join(f"'{s}'" if isinstance(s, str) else str(s) for s in size) + "]"
+        layout = tensor.get("layout", "")
+        layout_str = f", layout {layout}" if layout else ""
 
-        print(f'  ValueInfo "{name}": type {dtype_str}, shape {shape_str},')
+        print(
+            f'  ValueInfo "{name}": type {dtype_str}, shape {shape_str}{layout_str},'
+        )
 
     print("Input information")
     print("-" * 80)

@@ -1,6 +1,6 @@
 [project]
 name = "rknncli"
-version = "0.3.3"
+dynamic = ["version"]
 description = "A command line tool for parsing and displaying RKNN model information"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -22,6 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Utilities",
@@ -29,7 +30,6 @@ classifiers = [
 dependencies = [
     "flatbuffers",
     "graphviz",
-    "tomli >= 1.0.0 ; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
@@ -41,7 +41,6 @@ dev = [
     "mypy",
     "build",
     "twine",
-    "setuptools-scm",
 ]
 
 [project.scripts]
@@ -54,15 +53,15 @@ Documentation = "https://github.com/hebangwen/rknncli#readme"
 Issues = "https://github.com/hebangwen/rknncli/issues"
 
 [build-system]
-requires = ["setuptools>=61", "wheel", "setuptools-scm"]
+requires = ["setuptools>=61", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["rknncli*"]
 
-[tool.setuptools_scm]
-write_to = "rknncli/_version.py"
+[tool.setuptools.dynamic]
+version = {attr = "rknncli._version.__version__"}
 
 [tool.black]
 line-length = 100
@@ -70,6 +69,9 @@ target-version = ['py38']
 
 [tool.ruff]
 line-length = 100
+exclude = ["rknncli/schema"]
+
+[tool.ruff.lint]
 select = ["E", "F", "I", "N", "W"]
 ignore = ["E501"]
 

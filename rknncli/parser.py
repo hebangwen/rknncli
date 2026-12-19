@@ -1,17 +1,18 @@
-"""RKNN file parser with FlatBuffers support."""
+"""Unified RKNN parser for RKNN2, RKNN3 and JSON metadata files."""
 
+import ast
 import json
 import struct
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
-import flatbuffers
 from graphviz import Digraph
-from rknncli.schema.rknn.Model import Model
-from rknncli.schema.rknn.Graph import Graph as FBGraph
-from rknncli.schema.rknn.Tensor import Tensor
-from rknncli.schema.rknn.Node import Node
+
 from rknncli.graph import Graph as ComputeGraph
+from rknncli.layout import normalize_layout, resolve_layout
+from rknncli.rknx import RKNXParser
+from rknncli.schema.rknn.Graph import Graph as FBGraph
+from rknncli.schema.rknn.Model import Model
 
 
 class RKNNParser:
@@ -19,365 +20,404 @@ class RKNNParser:
 
     HEADER_SIZE = 64
     MAGIC_NUMBER = b"RKNN"
+    RKNX_MAGIC = b"RKNX"
 
     def __init__(self, file_path: Union[str, Path], parse_flatbuffers: bool = True):
         """Initialize parser with RKNN file path.
 
         Args:
             file_path: Path to the RKNN model file.
-            parse_flatbuffers: Whether to parse FlatBuffers data. Defaults to False.
+            parse_flatbuffers: Whether to parse FlatBuffers data. Defaults to True.
         """
         self.file_path = Path(file_path)
+        self.format = "unknown"
         self.header: Dict[str, Any] = {}
         self.model_info: Dict[str, Any] = {}
         self.fb_model: Optional[Model] = None
         self.vpmn_graph: Optional[ComputeGraph] = None
+        self.rknx: Optional[RKNXParser] = None
+        self._fb_info_cache: Optional[Dict[str, Any]] = None
+        self._generator_cache: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
+        self._json_layout_cache: Optional[Dict[str, str]] = None
         self._parse(parse_flatbuffers)
 
     def _parse(self, parse_flatbuffers: bool) -> None:
-        """Parse the RKNN file.
+        """Detect the container format and dispatch to the matching parser."""
 
-        Args:
-            parse_flatbuffers: Whether to parse FlatBuffers data.
-        """
-        with open(self.file_path, "rb") as f:
-            probe = f.read(4)
-            if probe not in (self.MAGIC_NUMBER,):
-                f.seek(0)
+        with open(self.file_path, "rb") as handle:
+            probe = handle.read(8)
+            if probe.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"{"):
+                handle.seek(0)
                 try:
-                    self.model_info = json.load(f)
-                    self.header = {
-                        "magic": b"JSON",
-                        "padding": b"",
-                        "file_format": 0,
-                        "file_length": 0,
-                    }
-                    return
-                except json.JSONDecodeError:
-                    f.seek(0)
-            else:
-                f.seek(0)
-            # Read header
-            header_data = f.read(self.HEADER_SIZE)
-            if len(header_data) < self.HEADER_SIZE:
-                raise ValueError(f"File too small: {self.file_path}")
+                    self.model_info = json.load(handle)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"Failed to parse JSON model: {error}")
+                self.format = "json"
+                self.header = {
+                    "magic": b"JSON",
+                    "padding": b"",
+                    "file_format": 0,
+                    "file_length": 0,
+                }
+                return
 
-            # Parse header
-            # Bytes 0-3: Magic number "RKNN"
-            magic = header_data[0:4]
-            if magic != self.MAGIC_NUMBER:
-                raise ValueError(f"Invalid magic number: {magic!r}, expected {self.MAGIC_NUMBER!r}")
+            if probe.startswith(self.MAGIC_NUMBER):
+                handle.seek(0)
+                self._parse_rknn2(handle, parse_flatbuffers)
+                return
 
-            # Bytes 4-7: Padding (4 bytes, zeros)
-            padding = header_data[4:8]
+            if probe.startswith(self.RKNX_MAGIC):
+                self._parse_rknn3()
+                return
 
-            # Bytes 8-15: File format version (8 bytes, little-endian uint64)
-            file_version = struct.unpack("<Q", header_data[8:16])[0]
-            if (file_version >> 8) != 0 and (file_version >> 8) != 0x10:
-                raise ValueError(f"unsupported rknn version {file_version}")
+        raise ValueError(f"Invalid magic number: {probe[:4]!r}")
 
-            # Bytes 16-23: File length (8 bytes, little-endian uint64)
-            file_length = struct.unpack("<Q", header_data[16:24])[0]
+    def _parse_rknn2(self, handle, parse_flatbuffers: bool) -> None:
+        """Parse RKNN2 (RKNN magic) files."""
 
-            self.header = {
-                "magic": magic,
-                "padding": padding,
-                "file_format": file_version,
-                "file_length": file_length,
-            }
+        self.format = "rknn2"
+        header_data = handle.read(self.HEADER_SIZE)
+        if len(header_data) < self.HEADER_SIZE:
+            raise ValueError(f"File too small: {self.file_path}")
 
-            # Calculate JSON offset and size
-            real_header_size = self.HEADER_SIZE
-            if (file_version & 0xff) <= 1 and file_length > 0:
-                # only 3 uint64 for rknn-v1
-                real_header_size = 24
+        magic = header_data[0:4]
+        if magic != self.MAGIC_NUMBER:
+            raise ValueError(
+                f"Invalid magic number: {magic!r}, expected {self.MAGIC_NUMBER!r}"
+            )
 
-            # Parse FlatBuffers data if requested
-            if parse_flatbuffers and file_length > 0:
-                f.seek(real_header_size)
-                fb_data = f.read(file_length)
-                if len(fb_data) == file_length:
-                    if file_version == 6:
-                        self.fb_model = Model.GetRootAs(fb_data, 0)
-                    else:
-                        # RV1106 uses version 0x103, and cannot be parsed by flatbuffers
-                        self.fb_model = None
-                        if fb_data[:4] == b"VPMN":
-                            self.vpmn_graph = ComputeGraph.from_vpmn(fb_data)
+        file_version = struct.unpack("<Q", header_data[8:16])[0]
+        if (file_version >> 8) not in (0, 0x10):
+            raise ValueError(f"unsupported rknn version {file_version}")
 
-            # Read JSON model info
-            file_size = self.file_path.stat().st_size
-            json_offset = real_header_size + file_length
-            f.seek(json_offset)
-            json_size = struct.unpack("<Q", f.read(8))[0]
-            if (
-                json_size <= 0 or
-                json_size > file_size - real_header_size - file_length - 8
-            ):
-                raise ValueError(f"Invalid JSON size: {json_size}")
+        file_length = struct.unpack("<Q", header_data[16:24])[0]
+        self.header = {
+            "magic": magic,
+            "padding": header_data[4:8],
+            "file_format": file_version,
+            "file_length": file_length,
+        }
 
-            json_data = f.read(json_size)
+        real_header_size = self.HEADER_SIZE
+        if (file_version & 0xFF) <= 1 and file_length > 0:
+            real_header_size = 24
 
-            try:
-                self.model_info = json.loads(json_data.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                raise ValueError(f"Failed to parse model info JSON: {e}")
+        if parse_flatbuffers and file_length > 0:
+            handle.seek(real_header_size)
+            fb_data = handle.read(file_length)
+            if len(fb_data) == file_length:
+                if file_version == 6:
+                    self.fb_model = Model.GetRootAs(fb_data, 0)
+                elif fb_data[:4] == b"VPMN":
+                    self.vpmn_graph = ComputeGraph.from_vpmn(fb_data)
+
+        file_size = self.file_path.stat().st_size
+        json_offset = real_header_size + file_length
+        handle.seek(json_offset)
+        json_size = struct.unpack("<Q", handle.read(8))[0]
+        if json_size <= 0 or json_size > file_size - real_header_size - file_length - 8:
+            raise ValueError(f"Invalid JSON size: {json_size}")
+
+        json_data = handle.read(json_size)
+        try:
+            self.model_info = json.loads(json_data.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise ValueError(f"Failed to parse model info JSON: {error}")
+
+    def _parse_rknn3(self) -> None:
+        """Parse RKNN3 (RKNX magic) files."""
+
+        self.rknx = RKNXParser(self.file_path)
+        self.format = "rknn3"
+        self.header = {
+            "magic": b"RKNX",
+            "padding": b"",
+            "file_format": self.rknx.header.version,
+            "file_length": self.file_path.stat().st_size,
+        }
 
     def get_flatbuffers_info(self) -> Dict[str, Any]:
-        """Get FlatBuffers model information.
+        """Get FlatBuffers model information."""
 
-        Returns:
-            Dictionary containing FlatBuffers model data.
-        """
+        if self._fb_info_cache is not None:
+            return self._fb_info_cache
+
+        if self.format == "rknn3" and self.rknx is not None:
+            info = self.rknx.info()
+            info["graphs"] = [
+                {
+                    "num_tensors": len(graph.tensors),
+                    "num_tasks": len(graph.tasks),
+                    "num_inputs": len(graph.inputs),
+                    "num_outputs": len(graph.outputs),
+                }
+                for graph in self.rknx.compute_graphs()
+            ]
+            self._fb_info_cache = info
+            return info
+
         if not self.fb_model:
+            self._fb_info_cache = {}
             return {}
 
-        info = {}
+        info: Dict[str, Any] = {}
+        for key, value in (
+            ("format", self.fb_model.Format()),
+            ("generator", self.fb_model.Generator()),
+            ("compiler", self.fb_model.Compiler()),
+            ("runtime", self.fb_model.Runtime()),
+            ("source", self.fb_model.Source()),
+        ):
+            if value:
+                info[key] = value.decode("utf-8")
 
-        # Basic model info
-        if self.fb_model.Format():
-            info["format"] = self.fb_model.Format().decode('utf-8')
-
-        if self.fb_model.Generator():
-            info["generator"] = self.fb_model.Generator().decode('utf-8')
-
-        if self.fb_model.Compiler():
-            info["compiler"] = self.fb_model.Compiler().decode('utf-8')
-
-        if self.fb_model.Runtime():
-            info["runtime"] = self.fb_model.Runtime().decode('utf-8')
-
-        if self.fb_model.Source():
-            info["source"] = self.fb_model.Source().decode('utf-8')
-
-        # Graphs info
         info["num_graphs"] = self.fb_model.GraphsLength()
-
-        # Input/Output JSON strings
         if self.fb_model.InputJson():
-            info["input_json"] = self.fb_model.InputJson().decode('utf-8')
-
+            info["input_json"] = self.fb_model.InputJson().decode("utf-8")
         if self.fb_model.OutputJson():
-            info["output_json"] = self.fb_model.OutputJson().decode('utf-8')
+            info["output_json"] = self.fb_model.OutputJson().decode("utf-8")
 
-        # Parse graphs
         graphs = []
-        for i in range(self.fb_model.GraphsLength()):
-            graph = self.fb_model.Graphs(i)
-            if graph:
-                graph_info = {
-                    "num_tensors": graph.TensorsLength(),
-                    "num_nodes": graph.NodesLength(),
-                    "num_inputs": graph.InputsLength(),
-                    "num_outputs": graph.OutputsLength(),
+        for graph_index in range(self.fb_model.GraphsLength()):
+            graph = self.fb_model.Graphs(graph_index)
+            if not graph:
+                continue
+            graph_info: Dict[str, Any] = {
+                "num_tensors": graph.TensorsLength(),
+                "num_nodes": graph.NodesLength(),
+                "num_inputs": graph.InputsLength(),
+                "num_outputs": graph.OutputsLength(),
+            }
+            graph_info["tensors"] = [
+                {
+                    "data_type": tensor.DataType(),
+                    "kind": tensor.Kind(),
+                    "name": tensor.Name().decode("utf-8") if tensor.Name() else "",
+                    "shape": [tensor.Shape(k) for k in range(tensor.ShapeLength())],
+                    "size": tensor.Size(),
+                    "index": tensor.Index(),
                 }
-
-                # Parse tensors
-                tensors = []
-                for j in range(graph.TensorsLength()):
-                    tensor = graph.Tensors(j)
-                    if tensor:
-                        tensor_info = {
-                            "data_type": tensor.DataType(),
-                            "kind": tensor.Kind(),
-                            "name": tensor.Name().decode('utf-8') if tensor.Name() else "",
-                            "shape": [tensor.Shape(k) for k in range(tensor.ShapeLength())],
-                            "size": tensor.Size(),
-                            "index": tensor.Index(),
-                        }
-                        tensors.append(tensor_info)
-                graph_info["tensors"] = tensors
-
-                # Parse nodes
-                nodes = []
-                for j in range(graph.NodesLength()):
-                    node = graph.Nodes(j)
-                    if node:
-                        node_info = {
-                            "type": node.Type().decode('utf-8') if node.Type() else "",
-                            "name": node.Name().decode('utf-8') if node.Name() else "",
-                            "num_inputs": node.InputsLength(),
-                            "num_outputs": node.OutputsLength(),
-                        }
-                        nodes.append(node_info)
-                graph_info["nodes"] = nodes
-
-                graphs.append(graph_info)
-
+                for tensor in (
+                    graph.Tensors(i) for i in range(graph.TensorsLength())
+                )
+                if tensor
+            ]
+            graph_info["nodes"] = [
+                {
+                    "type": node.Type().decode("utf-8") if node.Type() else "",
+                    "name": node.Name().decode("utf-8") if node.Name() else "",
+                    "num_inputs": node.InputsLength(),
+                    "num_outputs": node.OutputsLength(),
+                }
+                for node in (graph.Nodes(i) for i in range(graph.NodesLength()))
+                if node
+            ]
+            graphs.append(graph_info)
         info["graphs"] = graphs
-
+        self._fb_info_cache = info
         return info
 
+    def _generator_data(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Parse the generator JSON string once."""
+
+        if self._generator_cache is not None:
+            return self._generator_cache
+
+        raw = self.get_flatbuffers_info().get("generator")
+        if not raw:
+            self._generator_cache = ({}, {})
+            return self._generator_cache
+
+        data: Any = None
+        try:
+            data = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            try:
+                fixed = raw.replace("'", '"').replace("False", "false").replace(
+                    "True", "true"
+                )
+                data = json.loads(fixed)
+            except (json.JSONDecodeError, ValueError):
+                data = None
+
+        if not isinstance(data, dict):
+            self._generator_cache = ({}, {})
+            return self._generator_cache
+
+        self._generator_cache = (
+            data.get("attrs", {}) or {},
+            data.get("quant_tab", {}) or {},
+        )
+        return self._generator_cache
+
+    def _json_layouts(self) -> Dict[str, str]:
+        """Collect per-tensor layouts from input_json/output_json."""
+
+        if self._json_layout_cache is not None:
+            return self._json_layout_cache
+
+        layouts: Dict[str, str] = {}
+        info = self.get_flatbuffers_info()
+        for key in ("input_json", "output_json"):
+            raw = info.get(key)
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            for name, tensor in data.items():
+                if isinstance(tensor, dict):
+                    layout = normalize_layout(tensor.get("layout"))
+                    if layout:
+                        layouts[name] = layout
+
+        self._json_layout_cache = layouts
+        return layouts
+
     def get_input_info(self) -> List[Dict[str, Any]]:
-        """Get model input information.
+        """Get model input information."""
 
-        Returns:
-            List of input tensor information.
-        """
-        inputs = []
-        norm_tensors = {t["tensor_id"]: t for t in self.model_info.get("norm_tensor", [])}
+        if self.rknx is not None:
+            return [tensor.as_io_info() for tensor in self.rknx.io_config().inputs]
 
-        # Find input tensors from graph connections
-        for conn in self.model_info.get("graph", []):
-            if conn.get("left") == "input":
-                tensor_id = conn.get("right_tensor_id")
-                if tensor_id in norm_tensors:
-                    inputs.append(norm_tensors[tensor_id])
-
-        return inputs
+        norm_tensors = {
+            tensor["tensor_id"]: tensor
+            for tensor in self.model_info.get("norm_tensor", [])
+        }
+        return [
+            norm_tensors[connection["right_tensor_id"]]
+            for connection in self.model_info.get("graph", [])
+            if connection.get("left") == "input"
+            and connection.get("right_tensor_id") in norm_tensors
+        ]
 
     def get_output_info(self) -> List[Dict[str, Any]]:
-        """Get model output information.
+        """Get model output information."""
 
-        Returns:
-            List of output tensor information.
-        """
-        outputs = []
-        norm_tensors = {t["tensor_id"]: t for t in self.model_info.get("norm_tensor", [])}
+        if self.rknx is not None:
+            return [tensor.as_io_info() for tensor in self.rknx.io_config().outputs]
 
-        # Find output tensors from graph connections
-        for conn in self.model_info.get("graph", []):
-            if conn.get("left") == "output":
-                tensor_id = conn.get("right_tensor_id")
-                if tensor_id in norm_tensors:
-                    outputs.append(norm_tensors[tensor_id])
-
-        return outputs
+        norm_tensors = {
+            tensor["tensor_id"]: tensor
+            for tensor in self.model_info.get("norm_tensor", [])
+        }
+        return [
+            norm_tensors[connection["right_tensor_id"]]
+            for connection in self.model_info.get("graph", [])
+            if connection.get("left") == "output"
+            and connection.get("right_tensor_id") in norm_tensors
+        ]
 
     def get_model_name(self) -> str:
         """Get model name."""
+
+        if self.rknx is not None:
+            return self.rknx.header.description or self.file_path.stem
         return self.model_info.get("name", "Unknown")
 
     def get_version(self) -> str:
         """Get model version."""
+
+        if self.rknx is not None:
+            return str(self.rknx.header.version)
         return self.model_info.get("version", "Unknown")
 
     def get_target_platform(self) -> List[str]:
         """Get target platform."""
-        return self.model_info.get("target_platform", [])
+
+        if self.rknx is not None:
+            return [self.rknx.header.target_platform] if self.rknx.header.target_platform else []
+
+        platforms = self.model_info.get("target_platform", [])
+        if isinstance(platforms, str):
+            return [platforms]
+        return platforms
 
     def get_generator_info(self) -> Optional[Dict[str, Any]]:
-        """Get generator information from FlatBuffers.
+        """Get the parsed generator dictionary, if present."""
 
-        This is a placeholder function for future use to extract
-        generator information from FlatBuffers schema.
-
-        Returns:
-            Dictionary containing generator information, or None if not available.
-        """
         if not self.fb_model:
             return None
-        fb_info = self.get_flatbuffers_info()
-        generator_info = fb_info.get("generator", None)
-        if generator_info is None:
+        raw = self.get_flatbuffers_info().get("generator")
+        if not raw:
             return None
-
-        # 修复引号并解析 JSON
-        fixed_str = generator_info.replace("'", '"')
-        fixed_str = fixed_str.replace("False", "false").replace("True", "true")
-
         try:
-            return json.loads(fixed_str)
-        except json.JSONDecodeError:
-            # 如果解析失败，返回 None
+            data = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
             return None
+        return data if isinstance(data, dict) else None
+
+    def _merge_tensor(
+        self,
+        tensor: Dict[str, Any],
+        attrs: Dict[str, Any],
+        quant_tab: Dict[str, Any],
+        layouts: Dict[str, str],
+    ) -> Dict[str, Any]:
+        """Merge FlatBuffers layout/quant data into one JSON tensor."""
+
+        merged = dict(tensor)
+        name = merged.get("url", "")
+        attr = attrs.get(name, {}) if isinstance(attrs.get(name, {}), dict) else {}
+        quant = quant_tab.get(name, {}) if isinstance(quant_tab.get(name, {}), dict) else {}
+
+        merged["layout"] = resolve_layout(
+            attr.get("layout") or layouts.get(name),
+            merged.get("size", []),
+        )
+        merged["layout_ori"] = normalize_layout(attr.get("layout_ori"))
+
+        if quant:
+            merged["dtype"] = quant.get("dtype", merged.get("dtype", {}))
+            merged["quant_info"] = {
+                "qmethod": quant.get("qmethod", ""),
+                "qtype": quant.get("qtype", ""),
+                "scale": quant.get("scale", []),
+                "zero_point": quant.get("zero_point", []),
+            }
+        return merged
 
     def get_merged_io_info(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Get merged input/output information from both FlatBuffers and JSON.
+        """Get merged input/output information from all available sources."""
 
-        Returns:
-            Tuple of (inputs, outputs) with merged information.
-        """
-        # Get basic IO info from JSON
-        json_inputs = self.get_input_info()
-        json_outputs = self.get_output_info()
+        if self.rknx is not None:
+            return self.get_input_info(), self.get_output_info()
 
-        # If no FlatBuffers data, return JSON data as is
-        if not self.fb_model:
-            return json_inputs, json_outputs
+        inputs = self.get_input_info()
+        outputs = self.get_output_info()
 
-        # Get FlatBuffers info
-        fb_info = self.get_flatbuffers_info()
-
-        # Extract generator attributes and quant info
-        generator_attrs = {}
-        quant_tab = {}
-
-        # Parse generator JSON string if present
-        if fb_info.get("generator"):
-            try:
-                # Use ast.literal_eval to handle single quotes
-                import ast
-                gen_data = ast.literal_eval(fb_info["generator"])
-                if isinstance(gen_data, dict):
-                    generator_attrs = gen_data.get("attrs", {})
-                    quant_tab = gen_data.get("quant_tab", {})
-            except (ValueError, SyntaxError):
-                # Fallback: try JSON parse after fixing quotes
-                try:
-                    fixed_str = fb_info["generator"].replace("'", '"')
-                    gen_data = json.loads(fixed_str)
-                    if isinstance(gen_data, dict):
-                        generator_attrs = gen_data.get("attrs", {})
-                        quant_tab = gen_data.get("quant_tab", {})
-                except (json.JSONDecodeError, ValueError):
-                    pass
-
-        # Merge input information
-        merged_inputs = []
-        for inp in json_inputs:
-            io_name = inp.get("url", "")
-            merged_inp = inp.copy()
-
-            # Add layout info from generator attrs
-            if io_name in generator_attrs:
-                merged_inp["layout"] = generator_attrs[io_name].get("layout", "")
-                merged_inp["layout_ori"] = generator_attrs[io_name].get("layout_ori", "")
-
-            # Add quant info from quant_tab
-            if io_name in quant_tab:
-                merged_inp["dtype"] = quant_tab[io_name].get("dtype", inp.get("dtype", {}))
-                merged_inp["quant_info"] = {
-                    "qmethod": quant_tab[io_name].get("qmethod", ""),
-                    "qtype": quant_tab[io_name].get("qtype", ""),
-                    "scale": quant_tab[io_name].get("scale", []),
-                    "zero_point": quant_tab[io_name].get("zero_point", [])
-                }
-
-            merged_inputs.append(merged_inp)
-
-        # Merge output information
-        merged_outputs = []
-        for out in json_outputs:
-            io_name = out.get("url", "")
-            merged_out = out.copy()
-
-            # Add layout info from generator attrs
-            if io_name in generator_attrs:
-                merged_out["layout"] = generator_attrs[io_name].get("layout", "")
-                merged_out["layout_ori"] = generator_attrs[io_name].get("layout_ori", "")
-
-            # Add quant info from quant_tab
-            if io_name in quant_tab:
-                merged_out["dtype"] = quant_tab[io_name].get("dtype", out.get("dtype", {}))
-                merged_out["quant_info"] = {
-                    "qmethod": quant_tab[io_name].get("qmethod", ""),
-                    "qtype": quant_tab[io_name].get("qtype", ""),
-                    "scale": quant_tab[io_name].get("scale", []),
-                    "zero_point": quant_tab[io_name].get("zero_point", [])
-                }
-
-            merged_outputs.append(merged_out)
-
+        attrs, quant_tab = self._generator_data()
+        layouts = self._json_layouts()
+        merged_inputs = [
+            self._merge_tensor(tensor, attrs, quant_tab, layouts)
+            for tensor in inputs
+        ]
+        merged_outputs = [
+            self._merge_tensor(tensor, attrs, quant_tab, layouts)
+            for tensor in outputs
+        ]
+        model_layout = next(
+            (tensor["layout"] for tensor in merged_inputs if tensor.get("layout")),
+            "",
+        )
+        if model_layout:
+            for tensor in merged_outputs:
+                if not tensor.get("layout") and len(tensor.get("size", [])) == 4:
+                    tensor["layout"] = model_layout
         return merged_inputs, merged_outputs
 
     def _get_graph(self, graph_index: int = 0) -> FBGraph:
         """Get graph by index from FlatBuffers model."""
+
         if not self.fb_model:
             raise ValueError("FlatBuffers model data not available")
         if graph_index < 0 or graph_index >= self.fb_model.GraphsLength():
             raise ValueError(
-                f"Graph index out of range: {graph_index} (total {self.fb_model.GraphsLength()})"
+                f"Graph index out of range: {graph_index} "
+                f"(total {self.fb_model.GraphsLength()})"
             )
         graph = self.fb_model.Graphs(graph_index)
         if not graph:
@@ -385,10 +425,12 @@ class RKNNParser:
         return graph
 
     def build_graph(self, graph_index: int = 0) -> ComputeGraph:
-        """Build a compute graph for the given FlatBuffers graph index."""
+        """Build a compute graph for the requested graph index."""
+
+        if self.rknx is not None:
+            return self.rknx.build_graph(graph_index)
         if self.fb_model:
-            fb_graph = self._get_graph(graph_index)
-            return ComputeGraph.from_flatbuffers(fb_graph)
+            return ComputeGraph.from_flatbuffers(self._get_graph(graph_index))
         if self.vpmn_graph:
             return self.vpmn_graph
         if self.model_info and "nodes" in self.model_info and "connection" in self.model_info:
@@ -396,13 +438,17 @@ class RKNNParser:
         raise ValueError("No graph data available for visualization")
 
     def build_graphviz_graph(self, graph_index: int = 0) -> Digraph:
-        """Build a Graphviz graph for the given FlatBuffers graph index."""
+        """Build a Graphviz graph for the requested graph index."""
+
         graph = self.build_graph(graph_index)
         graph.infer_shapes()
         return graph.to_graphviz(use_shape_labels=True)
 
-    def render_graphviz(self, output_path: Union[str, Path], graph_index: int = 0) -> Path:
-        """Render Graphviz SVG for the given graph index."""
+    def render_graphviz(
+        self, output_path: Union[str, Path], graph_index: int = 0
+    ) -> Path:
+        """Render Graphviz SVG for the requested graph index."""
+
         output_path = Path(output_path)
         if output_path.suffix.lower() != ".svg":
             output_path = output_path.with_suffix(".svg")

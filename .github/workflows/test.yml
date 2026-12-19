@@ -12,13 +12,13 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.8', '3.9', '3.10', '3.11', '3.12']
+        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
 
     steps:
     - uses: actions/checkout@v4
 
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
 
@@ -56,6 +56,16 @@ jobs:
         curl -L -o assets/yolov5s_relu_rv1109_rv1126_out_opt.rknn \
           https://github.com/rockchip-linux/rknpu/raw/refs/heads/master/rknn/rknn_api/examples/rknn_yolov5_demo/model/rv1109_rv1126/yolov5s_relu_rv1109_rv1126_out_opt.rknn
 
+        # 下载 RKNN3 (RKNX) 模型
+        echo "Downloading RKNN3 YOLOv5 model..."
+        curl -L -o assets/yolov5-rknn3.rknn \
+          https://huggingface.co/DFRobot/yolo-rknn3-rk1828/resolve/5b1751c12341ccba136117e48db42df984cbb86a/yolov5/fp16/yolov5.rknn
+
+        # 下载 SenseVoice RKNN3 Transformer 模型
+        echo "Downloading SenseVoice-small RKNN3 model..."
+        curl -L -o assets/sensevoice-small-rknn3.rknn \
+          https://huggingface.co/DFRobot/sensevoice-small-rknn3-rk1828/resolve/04970d738667047beceb6e6a8ca4ca1c7e1e3103/model/sensevoice_fix_10s.rknn
+
         # 验证下载的文件
         echo "Verifying downloaded models:"
         ls -la assets/*.rknn
@@ -70,7 +80,7 @@ jobs:
 
     - name: Run tests
       run: |
-        pytest tests/ -v --tb=short --cov=rknncli --cov-report=xml
+        python -m pytest tests/ -v --tb=short --cov=rknncli --cov-report=xml
 
     - name: Upload coverage reports
       if: matrix.python-version == '3.11'

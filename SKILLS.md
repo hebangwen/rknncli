@@ -195,3 +195,20 @@
 ```
 
 ---
+
+## RKNN3 / RKNX 文件格式
+
+RKNN3 使用独立的 `RKNX` 容器，不再是 `RKNN` 头部：
+
+1. `RKNX`：文件头 magic
+2. 偏移 `0x50`：Header FlatBuffer
+3. `RKNX_SUB`：子模型 magic
+4. 偏移 `RKNX_SUB + 0x58`：SubModel FlatBuffer
+
+Header 中包含 `version`、`description`、`compiler_version`、
+`toolkit_version`、`hardware`（target/vrv/npu core）、`io_configs`
+以及默认 shape id。`io_configs` 的输入/输出是 `Tensor` 表，包含
+`type`、`layout`、`shape`、`orig_shape`、`stride`、量化参数等字段。
+
+`rknncli/rknx.py` 只实现了这些字段所需的 FlatBuffers 读取器，避免引入
+官方 toolkit 的 100 MB 运行时依赖。

@@ -20,7 +20,9 @@ This is a Python project repository for working with RKNN (Rockchip Neural Netwo
 │   ├── __init__.py
 │   ├── _version.py     # Auto-generated version
 │   ├── cli.py          # Command-line interface
-│   ├── parser.py       # RKNN file parser
+│   ├── parser.py       # Unified RKNN2/RKNN3/JSON parser
+│   ├── rknx.py         # RKNN3 (RKNX) container reader
+│   ├── layout.py       # Tensor layout normalization
 │   ├── graph.py        # Graph representation and Graphviz visualization
 │   └── metadata.py     # Operator categories and colors
 ├── schemas/            # FlatBuffers schema

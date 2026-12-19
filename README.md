@@ -5,8 +5,9 @@ A command line tool for parsing and displaying RKNN model information with FlatB
 ## Features
 
 - Parse both FlatBuffers binary data and JSON metadata from RKNN files
+- Parse RKNN3 (`RKNX`) model containers
 - Extract detailed model information including format, compiler, runtime
-- Display input/output tensor information with layout (NCHW) and data type
+- Display input/output tensor information with normalized layout and data type
 - Visualize FlatBuffers graph with Graphviz (SVG output)
 - Python 3.8+ compatible
 
@@ -21,7 +22,7 @@ pip install rknncli
 ### Development Installation
 
 ```bash
-git clone https://github.com/your-username/rknncli.git
+git clone https://github.com/hebangwen/rknncli.git
 cd rknncli
 pip install -e .
 ```
@@ -35,13 +36,15 @@ rknncli <path-to-rknn-model>
 Example:
 
 ```bash
-rknncli assets/base-encoder.rknn
+rknncli assets/yolov5s-640-640-rk3588.rknn
+rknncli assets/yolov5-rknn3.rknn
+rknncli assets/sensevoice-small-rknn3.rknn
 ```
 
 Graph visualization:
 
 ```bash
-rknncli assets/base-encoder.rknn --draw base-encoder.svg
+rknncli assets/yolov5s-640-640-rk3588.rknn --draw yolov5s.svg
 ```
 
 Note: Graph visualization requires Graphviz installed and `dot` available in `PATH`.
@@ -55,19 +58,23 @@ Model: rknn model
 Target Platform: rk3588
 Format: RKNPU v2
 Source: ONNX
-Compiler: 2.1.0+708089d1(compiler version: 2.1.0)
+Compiler: 1.6.2-source_code(compiler version: 1.6.2b0 ...)
 Runtime: rk3588
 Number of graphs: 1
 
 Input information
 --------------------------------------------------------------------------------
-  ValueInfo "base-mel": type FLOAT32, shape [1, 80, 3000], layout NCHW,
+  ValueInfo "images": type FLOAT32, shape [1, 3, 640, 640], layout NCHW,
 
 Output information
 --------------------------------------------------------------------------------
-  ValueInfo "cross_k_0": type FLOAT16, shape [1, 1500, 512], layout NCHW,
-  ValueInfo "cross_v_0": type FLOAT16, shape [1, 1500, 512], layout NCHW,
+  ValueInfo "output0": type FLOAT32, shape [1, 255, 80, 80], layout NCHW,
+  ValueInfo "286": type FLOAT32, shape [1, 255, 40, 40], layout NCHW,
+  ValueInfo "288": type FLOAT32, shape [1, 255, 20, 20], layout NCHW,
 ```
+
+RKNN3 models use the same output structure, with `Format: RKNN3`,
+`Toolkit: ...`, and layouts taken from the RKNX tensor metadata.
 
 ## Development
 
@@ -87,7 +94,7 @@ cd rknncli
 pip install -e .
 
 # Run tests
-rknncli assets/base-encoder.rknn
+pytest
 ```
 
 ### Updating FlatBuffers Schema
@@ -108,7 +115,7 @@ To publish a new version:
 python -m build
 
 # Upload to PyPI
-./scripts/upload_to_pypi.sh
+python -m twine upload dist/*
 ```
 
 ## Changelog
